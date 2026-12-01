@@ -151,12 +151,28 @@ export async function getSessionQr(): Promise<string | null> {
  * Session config (webhooks, HMAC key, NOWEB store) survives, and group→company
  * mappings live in our own database keyed by groupJid — neither is touched.
  */
+/** States where re-pairing is pointless or destructive, so we only wait. */
+const NO_LOGOUT_STATES = new Set([
+  'WORKING', // already paired
+  'SCAN_QR_CODE', // a pairing window is already open — logging out discards it
+  'STARTING', // WAHA is still booting; it refuses logout and resolves on its own
+])
+
 export async function restartSession(): Promise<WahaSessionStatus | null> {
   const current = await getSessionStatus()
-  if (current?.status === 'WORKING') return current
+  if (current?.status === 'WORKING' || current?.status === 'SCAN_QR_CODE') return current
 
-  const res = await wahaFetch(`/api/sessions/${WAHA_SESSION}/logout`, { method: 'POST' })
-  if (!res.ok) return null
+  // Only a dead session needs its credentials cleared. A STARTING session is
+  // mid-boot: WAHA rejects logout, and it reaches SCAN_QR_CODE by itself — so
+  // fall through to the poll instead of reporting failure.
+  if (!current || !NO_LOGOUT_STATES.has(current.status)) {
+    const res = await wahaFetch(`/api/sessions/${WAHA_SESSION}/logout`, { method: 'POST' })
+    // A refused logout is not fatal: the session may still be progressing
+    // towards a QR on its own, and the poll below is what actually decides.
+    if (!res.ok) {
+      console.warn('[waha] logout refused', res.status, 'from state', current?.status ?? 'unknown')
+    }
+  }
 
   for (let attempt = 0; attempt < 20; attempt++) {
     await new Promise((r) => setTimeout(r, 2000))
