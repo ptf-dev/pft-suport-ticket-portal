@@ -1,8 +1,12 @@
 /**
- * Regression guard for reconnect: the Reconnect button reported
- * "Could not open a pairing window (WhatsApp reported STARTING)" because
- * restartSession POSTed /logout at a session that was still booting, WAHA
- * refused it, and the early return skipped the poll that would have succeeded.
+ * Regression guard for reconnect.
+ *
+ * Two bugs shipped here. First, restartSession POSTed /logout at a session that
+ * was still booting, WAHA refused it, and an early return skipped the poll.
+ * Waiting instead turned out not to be enough: a NOWEB session can wedge in
+ * STARTING indefinitely, retrying dead credentials and never emitting a QR,
+ * while refusing logout the whole time. Only the full stop → logout → start
+ * lifecycle breaks that, so these tests pin the ladder, not just the waiting.
  */
 
 const ORIGINAL_ENV = { ...process.env }
@@ -10,6 +14,7 @@ const ORIGINAL_ENV = { ...process.env }
 function statusResponse(status: string) {
   return { ok: true, json: async () => ({ status }), text: async () => '' }
 }
+const OK = { ok: true, json: async () => ({}), text: async () => '' }
 
 describe('restartSession', () => {
   let fetchMock: jest.Mock
@@ -29,76 +34,118 @@ describe('restartSession', () => {
     process.env = { ...ORIGINAL_ENV }
   })
 
-  /** Runs restartSession to completion while driving the 2s poll timers. */
+  /**
+   * Drive the 2s poll timers to completion. `advanceTimersByTimeAsync` is
+   * required rather than the sync variant: each poll iteration awaits a fetch,
+   * and the sync version does not drain those microtasks between ticks.
+   */
   async function run(restartSession: () => Promise<unknown>) {
     const promise = restartSession()
-    for (let i = 0; i < 20; i++) {
-      await Promise.resolve()
-      jest.advanceTimersByTime(2000)
-      await Promise.resolve()
+    for (let i = 0; i < 30; i++) {
+      await jest.advanceTimersByTimeAsync(2000)
     }
     return promise
   }
 
-  function logoutCalls() {
-    return fetchMock.mock.calls.filter(([url]) => String(url).includes('/logout'))
-  }
+  const called = (action: string) =>
+    fetchMock.mock.calls.filter(([url]) => String(url).endsWith(`/${action}`))
 
-  it('does not log out a booting session, and waits for its QR', async () => {
+  it('breaks a session wedged in STARTING with stop → logout → start', async () => {
+    const { restartSession } = await import('./waha')
+    fetchMock
+      .mockResolvedValueOnce(statusResponse('STARTING')) // initial read
+      .mockResolvedValueOnce(OK) // stop
+      .mockResolvedValueOnce(OK) // logout
+      .mockResolvedValueOnce(OK) // start
+      .mockResolvedValue(statusResponse('SCAN_QR_CODE'))
+
+    const result = await run(restartSession)
+
+    expect(called('stop')).toHaveLength(1)
+    expect(called('logout')).toHaveLength(1)
+    expect(called('start')).toHaveLength(1)
+    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
+  })
+
+  it('runs the same ladder for a FAILED session', async () => {
+    const { restartSession } = await import('./waha')
+    fetchMock
+      .mockResolvedValueOnce(statusResponse('FAILED'))
+      .mockResolvedValueOnce(OK)
+      .mockResolvedValueOnce(OK)
+      .mockResolvedValueOnce(OK)
+      .mockResolvedValue(statusResponse('SCAN_QR_CODE'))
+
+    const result = await run(restartSession)
+
+    expect(called('stop')).toHaveLength(1)
+    expect(called('start')).toHaveLength(1)
+    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
+  })
+
+  it('keeps going when stop and logout are refused', async () => {
+    const { restartSession } = await import('./waha')
+    const refused = { ok: false, status: 422, json: async () => ({}), text: async () => '' }
+    fetchMock
+      .mockResolvedValueOnce(statusResponse('STARTING'))
+      .mockResolvedValueOnce(refused) // stop refused
+      .mockResolvedValueOnce(refused) // logout refused
+      .mockResolvedValueOnce(OK) // start
+      .mockResolvedValue(statusResponse('SCAN_QR_CODE'))
+
+    const result = await run(restartSession)
+
+    // Previously a refusal here returned null and surfaced as "Restart failed".
+    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
+  })
+
+  it('still polls when start itself is refused', async () => {
+    const { restartSession } = await import('./waha')
+    const refused = { ok: false, status: 422, json: async () => ({}), text: async () => '' }
+    fetchMock
+      .mockResolvedValueOnce(statusResponse('STARTING'))
+      .mockResolvedValueOnce(OK)
+      .mockResolvedValueOnce(OK)
+      .mockResolvedValueOnce(refused) // start refused — already starting
+      .mockResolvedValue(statusResponse('SCAN_QR_CODE'))
+
+    const result = await run(restartSession)
+
+    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
+  })
+
+  it('reports the stuck state rather than hanging when no QR ever appears', async () => {
     const { restartSession } = await import('./waha')
     fetchMock
       .mockResolvedValueOnce(statusResponse('STARTING'))
-      .mockResolvedValue(statusResponse('SCAN_QR_CODE'))
+      .mockResolvedValueOnce(OK)
+      .mockResolvedValueOnce(OK)
+      .mockResolvedValueOnce(OK)
+      .mockResolvedValue(statusResponse('STARTING'))
 
     const result = await run(restartSession)
 
-    expect(logoutCalls()).toHaveLength(0)
-    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
+    expect(result).toEqual({ status: 'STARTING' })
   })
 
-  it('logs out a dead session before polling', async () => {
-    const { restartSession } = await import('./waha')
-    fetchMock
-      .mockResolvedValueOnce(statusResponse('FAILED'))
-      .mockResolvedValueOnce({ ok: true, json: async () => ({}), text: async () => '' })
-      .mockResolvedValue(statusResponse('SCAN_QR_CODE'))
-
-    const result = await run(restartSession)
-
-    expect(logoutCalls()).toHaveLength(1)
-    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
-  })
-
-  it('keeps polling when logout is refused instead of reporting failure', async () => {
-    const { restartSession } = await import('./waha')
-    fetchMock
-      .mockResolvedValueOnce(statusResponse('FAILED'))
-      .mockResolvedValueOnce({ ok: false, status: 422, json: async () => ({}), text: async () => '' })
-      .mockResolvedValue(statusResponse('SCAN_QR_CODE'))
-
-    const result = await run(restartSession)
-
-    // The old code returned null here, which surfaced as "Restart failed".
-    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
-  })
-
-  it('returns a already-open pairing window untouched', async () => {
+  it('leaves an already-open pairing window untouched', async () => {
     const { restartSession } = await import('./waha')
     fetchMock.mockResolvedValue(statusResponse('SCAN_QR_CODE'))
 
     const result = await restartSession()
 
-    expect(logoutCalls()).toHaveLength(0)
+    expect(called('stop')).toHaveLength(0)
+    expect(called('logout')).toHaveLength(0)
     expect(result).toEqual({ status: 'SCAN_QR_CODE' })
   })
 
-  it('returns a working session without touching it', async () => {
+  it('leaves a working session untouched', async () => {
     const { restartSession } = await import('./waha')
     fetchMock.mockResolvedValue(statusResponse('WORKING'))
 
     const result = await restartSession()
 
-    expect(logoutCalls()).toHaveLength(0)
+    expect(called('stop')).toHaveLength(0)
     expect(result).toEqual({ status: 'WORKING' })
   })
 })

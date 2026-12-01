@@ -152,35 +152,55 @@ export async function getSessionQr(): Promise<string | null> {
  * mappings live in our own database keyed by groupJid — neither is touched.
  */
 /** States where re-pairing is pointless or destructive, so we only wait. */
-const NO_LOGOUT_STATES = new Set([
-  'WORKING', // already paired
-  'SCAN_QR_CODE', // a pairing window is already open — logging out discards it
-  'STARTING', // WAHA is still booting; it refuses logout and resolves on its own
-])
-
-export async function restartSession(): Promise<WahaSessionStatus | null> {
-  const current = await getSessionStatus()
-  if (current?.status === 'WORKING' || current?.status === 'SCAN_QR_CODE') return current
-
-  // Only a dead session needs its credentials cleared. A STARTING session is
-  // mid-boot: WAHA rejects logout, and it reaches SCAN_QR_CODE by itself — so
-  // fall through to the poll instead of reporting failure.
-  if (!current || !NO_LOGOUT_STATES.has(current.status)) {
-    const res = await wahaFetch(`/api/sessions/${WAHA_SESSION}/logout`, { method: 'POST' })
-    // A refused logout is not fatal: the session may still be progressing
-    // towards a QR on its own, and the poll below is what actually decides.
-    if (!res.ok) {
-      console.warn('[waha] logout refused', res.status, 'from state', current?.status ?? 'unknown')
+/** Fire a session lifecycle call, logging rather than throwing on refusal. */
+async function sessionAction(action: 'stop' | 'logout' | 'start'): Promise<boolean> {
+  // Tighter than the default: three of these run before a 50s poll, and the
+  // whole reconnect has to finish inside the route's 90s budget.
+  const res = await wahaFetch(`/api/sessions/${WAHA_SESSION}/${action}`, {
+    method: 'POST',
+    timeoutMs: 8_000,
+  }).catch(
+    (err) => {
+      console.warn(`[waha] ${action} threw`, err instanceof Error ? err.message : String(err))
+      return null
     }
-  }
+  )
+  if (!res) return false
+  if (!res.ok) console.warn(`[waha] ${action} refused`, res.status)
+  return res.ok
+}
 
-  for (let attempt = 0; attempt < 20; attempt++) {
+/** Poll until the session reaches a terminal state we can act on. */
+async function pollForPairable(attempts: number): Promise<WahaSessionStatus | null> {
+  for (let i = 0; i < attempts; i++) {
     await new Promise((r) => setTimeout(r, 2000))
     const status = await getSessionStatus()
     if (!status) continue
     if (status.status === 'SCAN_QR_CODE' || status.status === 'WORKING') return status
   }
   return getSessionStatus()
+}
+
+export async function restartSession(): Promise<WahaSessionStatus | null> {
+  const current = await getSessionStatus()
+  // Already paired, or a pairing window is already open — leave it alone.
+  if (current?.status === 'WORKING' || current?.status === 'SCAN_QR_CODE') return current
+
+  // A NOWEB session can wedge in STARTING: Baileys retries credentials that are
+  // no longer valid, never emits a QR, and refuses `logout` the whole time, so
+  // neither waiting nor logging out gets us out. The way through is the full
+  // lifecycle — stop it (allowed from any state), clear the dead credentials
+  // while it is stopped, then start it clean. Each step is best-effort because
+  // the state we are recovering from is by definition inconsistent.
+  await sessionAction('stop')
+  await sessionAction('logout')
+  const started = await sessionAction('start')
+  if (!started) {
+    // Start refused usually means it is already starting — keep polling anyway.
+    console.warn('[waha] start refused; polling for a QR regardless')
+  }
+
+  return pollForPairable(25)
 }
 
 /**
