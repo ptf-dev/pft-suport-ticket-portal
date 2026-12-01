@@ -63,6 +63,10 @@ export function WhatsappGroupsClient({ companies }: { companies: Company[] }) {
   const [reconnecting, setReconnecting] = useState(false)
   const [pairingCode, setPairingCode] = useState<string | null>(null)
   const [reconnectError, setReconnectError] = useState<string | null>(null)
+  const [reconnectSteps, setReconnectSteps] = useState<
+    { action: string; ok: boolean; httpStatus: number | null; detail: string | null }[] | null
+  >(null)
+  const [reconnectDiagnostics, setReconnectDiagnostics] = useState<Record<string, any> | null>(null)
   const [selectedCompanies, setSelectedCompanies] = useState<Record<string, string>>({})
 
   const load = async () => {
@@ -140,6 +144,8 @@ export function WhatsappGroupsClient({ companies }: { companies: Company[] }) {
     setReconnecting(true)
     setPairingCode(null)
     setReconnectError(null)
+    setReconnectSteps(null)
+    setReconnectDiagnostics(null)
     try {
       const res = await fetch('/api/admin/whatsapp/session/reconnect', {
         method: 'POST',
@@ -148,12 +154,16 @@ export function WhatsappGroupsClient({ companies }: { companies: Company[] }) {
       if (res?.qr) {
         setSession((prev) => (prev ? { ...prev, status: res.status, qr: res.qr } : prev))
       } else if (res?.status !== 'WORKING') {
-        // Without this the button looked like it did nothing at all.
+        // Without this the button looked like it did nothing at all. The step
+        // list matters as much as the message: a refused stop/logout/start is
+        // a WhatsApp-side problem, while all-OK plus no QR is a stuck session.
         setReconnectError(
           res?.error
             ? String(res.error)
-            : `Could not open a pairing window (WhatsApp reported "${res?.status ?? 'no response'}"). Try again in a minute.`
+            : `Could not open a pairing window (WhatsApp reported "${res?.status ?? 'no response'}").`
         )
+        setReconnectSteps(Array.isArray(res?.steps) ? res.steps : null)
+        setReconnectDiagnostics(res?.diagnostics ?? null)
       }
     } finally {
       setReconnecting(false)
@@ -229,8 +239,38 @@ export function WhatsappGroupsClient({ companies }: { companies: Company[] }) {
               </div>
 
               {reconnectError && (
-                <div className="rounded-md bg-red-50 dark:bg-red-900/20 border-l-4 border-red-500 p-3 text-sm text-red-800 dark:text-red-200">
-                  {reconnectError}
+                <div className="rounded-md bg-red-50 dark:bg-red-900/20 border-l-4 border-red-500 p-3 text-sm text-red-800 dark:text-red-200 space-y-2">
+                  <div>{reconnectError}</div>
+
+                  {reconnectSteps && reconnectSteps.length > 0 && (
+                    <div className="font-mono text-xs space-y-0.5">
+                      {reconnectSteps.map((s) => (
+                        <div key={s.action}>
+                          {s.ok ? '✓' : '✗'} {s.action}
+                          {s.httpStatus !== null ? ` → ${s.httpStatus}` : ' → no response'}
+                          {s.detail ? ` · ${s.detail}` : ''}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {reconnectDiagnostics && (
+                    <div className="font-mono text-xs space-y-0.5">
+                      {reconnectDiagnostics.engine && <div>engine: {String(reconnectDiagnostics.engine)}</div>}
+                      {Array.isArray(reconnectDiagnostics.statuses) && (
+                        <div className="break-words">
+                          history: {reconnectDiagnostics.statuses.join(' → ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {reconnectSteps?.every((s) => s.ok) && (
+                    <div className="text-xs">
+                      WhatsApp accepted every command and still produced no QR, so the session is
+                      stuck on its side. Restart the WAHA container, then try again.
+                    </div>
+                  )}
                 </div>
               )}
 

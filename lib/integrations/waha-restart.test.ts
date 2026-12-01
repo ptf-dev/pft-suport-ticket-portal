@@ -66,7 +66,7 @@ describe('restartSession', () => {
     expect(called('stop')).toHaveLength(1)
     expect(called('logout')).toHaveLength(1)
     expect(called('start')).toHaveLength(1)
-    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
+    expect((result as any).status).toEqual({ status: 'SCAN_QR_CODE' })
   })
 
   it('runs the same ladder for a FAILED session', async () => {
@@ -82,7 +82,7 @@ describe('restartSession', () => {
 
     expect(called('stop')).toHaveLength(1)
     expect(called('start')).toHaveLength(1)
-    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
+    expect((result as any).status).toEqual({ status: 'SCAN_QR_CODE' })
   })
 
   it('keeps going when stop and logout are refused', async () => {
@@ -98,7 +98,7 @@ describe('restartSession', () => {
     const result = await run(restartSession)
 
     // Previously a refusal here returned null and surfaced as "Restart failed".
-    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
+    expect((result as any).status).toEqual({ status: 'SCAN_QR_CODE' })
   })
 
   it('still polls when start itself is refused', async () => {
@@ -113,7 +113,7 @@ describe('restartSession', () => {
 
     const result = await run(restartSession)
 
-    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
+    expect((result as any).status).toEqual({ status: 'SCAN_QR_CODE' })
   })
 
   it('reports the stuck state rather than hanging when no QR ever appears', async () => {
@@ -127,7 +127,7 @@ describe('restartSession', () => {
 
     const result = await run(restartSession)
 
-    expect(result).toEqual({ status: 'STARTING' })
+    expect((result as any).status).toEqual({ status: 'STARTING' })
   })
 
   it('leaves an already-open pairing window untouched', async () => {
@@ -138,7 +138,7 @@ describe('restartSession', () => {
 
     expect(called('stop')).toHaveLength(0)
     expect(called('logout')).toHaveLength(0)
-    expect(result).toEqual({ status: 'SCAN_QR_CODE' })
+    expect((result as any).status).toEqual({ status: 'SCAN_QR_CODE' })
   })
 
   it('leaves a working session untouched', async () => {
@@ -148,6 +148,54 @@ describe('restartSession', () => {
     const result = await restartSession()
 
     expect(called('stop')).toHaveLength(0)
-    expect(result).toEqual({ status: 'WORKING' })
+    expect((result as any).status).toEqual({ status: 'WORKING' })
+  })
+})
+
+describe('restartSession diagnostics', () => {
+  let fetchMock: jest.Mock
+
+  beforeEach(() => {
+    jest.resetModules()
+    jest.useFakeTimers({ doNotFake: ['performance'] })
+    process.env.WAHA_URL = 'http://waha.test'
+    process.env.WAHA_API_KEY = 'test-key'
+    process.env.WAHA_SESSION = 'default'
+    fetchMock = jest.fn()
+    global.fetch = fetchMock as unknown as typeof fetch
+  })
+
+  afterEach(() => jest.useRealTimers())
+
+  it('reports the HTTP status and body of a refused lifecycle call', async () => {
+    const { restartSession } = await import('./waha')
+    fetchMock
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'STARTING' }), text: async () => '' })
+      .mockResolvedValueOnce({ ok: false, status: 422, text: async () => 'session is starting' })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({}), text: async () => '' })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({}), text: async () => '' })
+      .mockResolvedValue({ ok: true, json: async () => ({ status: 'STARTING' }), text: async () => '' })
+
+    const promise = restartSession()
+    for (let i = 0; i < 40; i++) await jest.advanceTimersByTimeAsync(2000)
+    const { steps } = (await promise) as { steps: { action: string; ok: boolean; httpStatus: number | null; detail: string | null }[] }
+
+    expect(steps.map((s) => s.action)).toEqual(['stop', 'logout', 'start'])
+    expect(steps[0]).toMatchObject({ ok: false, httpStatus: 422, detail: 'session is starting' })
+    expect(steps[1].ok).toBe(true)
+  })
+
+  it('records a thrown call as no response rather than losing it', async () => {
+    const { restartSession } = await import('./waha')
+    fetchMock
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'FAILED' }), text: async () => '' })
+      .mockRejectedValueOnce(new Error('ECONNREFUSED'))
+      .mockResolvedValue({ ok: true, json: async () => ({ status: 'SCAN_QR_CODE' }), text: async () => '' })
+
+    const promise = restartSession()
+    for (let i = 0; i < 40; i++) await jest.advanceTimersByTimeAsync(2000)
+    const { steps } = (await promise) as { steps: { action: string; httpStatus: number | null; detail: string | null }[] }
+
+    expect(steps[0]).toMatchObject({ action: 'stop', httpStatus: null, detail: 'ECONNREFUSED' })
   })
 })

@@ -104,6 +104,27 @@ export interface WahaSessionStatus {
   qr?: string
 }
 
+/**
+ * The session's own account of itself: engine, and the `statuses` history WAHA
+ * keeps. The history is the thing worth reading when a session never leaves
+ * STARTING — it shows whether it ever reached SCAN_QR_CODE at all, which
+ * separates "WhatsApp never offered a QR" from "we never asked for one".
+ */
+export async function getSessionDiagnostics(): Promise<Record<string, unknown> | null> {
+  const res = await wahaFetch(`/api/sessions/${WAHA_SESSION}`, { timeoutMs: 8_000 }).catch(
+    () => null
+  )
+  if (!res || !res.ok) return null
+  const data: any = await res.json().catch(() => null)
+  if (!data) return null
+  return {
+    status: data.status ?? null,
+    engine: data.engine?.engine ?? data.engine ?? null,
+    statuses: Array.isArray(data.statuses) ? data.statuses.slice(-12) : null,
+    me: data.me?.id ?? null,
+  }
+}
+
 export async function getSessionStatus(timeoutMs?: number): Promise<WahaSessionStatus | null> {
   const res = await wahaFetch(`/api/sessions/${WAHA_SESSION}`, timeoutMs ? { timeoutMs } : {}).catch(
     () => null
@@ -159,22 +180,33 @@ const RECONNECT_BUDGET_MS = 55_000
 /** A status read during the poll is cheap; never let one eat the budget. */
 const POLL_READ_TIMEOUT_MS = 4_000
 
-/** Fire a session lifecycle call, logging rather than throwing on refusal. */
-async function sessionAction(action: 'stop' | 'logout' | 'start'): Promise<boolean> {
-  // Tighter than the default: three of these run before a 50s poll, and the
-  // whole reconnect has to finish inside the route's 90s budget.
+/** What one lifecycle call actually did, so a failure is visible, not guessed. */
+export interface SessionStep {
+  action: string
+  ok: boolean
+  httpStatus: number | null
+  detail: string | null
+}
+
+/** Fire a session lifecycle call, recording the outcome rather than throwing. */
+async function sessionAction(action: 'stop' | 'logout' | 'start'): Promise<SessionStep> {
+  // Tighter than the default: three of these run before the poll, and the whole
+  // reconnect has to answer inside RECONNECT_BUDGET_MS.
   const res = await wahaFetch(`/api/sessions/${WAHA_SESSION}/${action}`, {
     method: 'POST',
     timeoutMs: 8_000,
-  }).catch(
-    (err) => {
-      console.warn(`[waha] ${action} threw`, err instanceof Error ? err.message : String(err))
-      return null
-    }
-  )
-  if (!res) return false
-  if (!res.ok) console.warn(`[waha] ${action} refused`, res.status)
-  return res.ok
+  }).catch((err) => {
+    const detail = err instanceof Error ? err.message : String(err)
+    console.warn(`[waha] ${action} threw`, detail)
+    return { threw: detail } as const
+  })
+
+  if ('threw' in res) return { action, ok: false, httpStatus: null, detail: res.threw }
+
+  // WAHA puts the reason in the body; without it a refusal is just a number.
+  const detail = res.ok ? null : await res.text().then((t) => t.slice(0, 300)).catch(() => null)
+  if (!res.ok) console.warn(`[waha] ${action} refused`, res.status, detail)
+  return { action, ok: res.ok, httpStatus: res.status, detail }
 }
 
 /** Poll until the session reaches a terminal state we can act on. */
@@ -199,11 +231,18 @@ async function pollForPairable(deadline: number): Promise<WahaSessionStatus | nu
   return last ?? getSessionStatus(POLL_READ_TIMEOUT_MS)
 }
 
-export async function restartSession(): Promise<WahaSessionStatus | null> {
+export interface RestartOutcome {
+  status: WahaSessionStatus | null
+  /** Every WAHA call made, in order — the record that ends the guessing. */
+  steps: SessionStep[]
+}
+
+export async function restartSession(): Promise<RestartOutcome> {
   const deadline = Date.now() + RECONNECT_BUDGET_MS
+  const steps: SessionStep[] = []
   const current = await getSessionStatus(POLL_READ_TIMEOUT_MS)
   // Already paired, or a pairing window is already open — leave it alone.
-  if (current?.status === 'WORKING' || current?.status === 'SCAN_QR_CODE') return current
+  if (current?.status === 'WORKING' || current?.status === 'SCAN_QR_CODE') return { status: current, steps }
 
   // A NOWEB session can wedge in STARTING: Baileys retries credentials that are
   // no longer valid, never emits a QR, and refuses `logout` the whole time, so
@@ -211,15 +250,12 @@ export async function restartSession(): Promise<WahaSessionStatus | null> {
   // lifecycle — stop it (allowed from any state), clear the dead credentials
   // while it is stopped, then start it clean. Each step is best-effort because
   // the state we are recovering from is by definition inconsistent.
-  await sessionAction('stop')
-  await sessionAction('logout')
-  const started = await sessionAction('start')
-  if (!started) {
-    // Start refused usually means it is already starting — keep polling anyway.
-    console.warn('[waha] start refused; polling for a QR regardless')
-  }
+  steps.push(await sessionAction('stop'))
+  steps.push(await sessionAction('logout'))
+  steps.push(await sessionAction('start'))
 
-  return pollForPairable(deadline)
+  const status = await pollForPairable(deadline)
+  return { status, steps }
 }
 
 /**
