@@ -104,9 +104,11 @@ export interface WahaSessionStatus {
   qr?: string
 }
 
-export async function getSessionStatus(): Promise<WahaSessionStatus | null> {
-  const res = await wahaFetch(`/api/sessions/${WAHA_SESSION}`)
-  if (!res.ok) return null
+export async function getSessionStatus(timeoutMs?: number): Promise<WahaSessionStatus | null> {
+  const res = await wahaFetch(`/api/sessions/${WAHA_SESSION}`, timeoutMs ? { timeoutMs } : {}).catch(
+    () => null
+  )
+  if (!res || !res.ok) return null
   const data: any = await res.json().catch(() => null)
   if (!data) return null
   return { status: data.status ?? 'UNKNOWN' }
@@ -152,6 +154,11 @@ export async function getSessionQr(): Promise<string | null> {
  * mappings live in our own database keyed by groupJid — neither is touched.
  */
 /** States where re-pairing is pointless or destructive, so we only wait. */
+/** Whole reconnect must answer inside this, so the UI never hangs. */
+const RECONNECT_BUDGET_MS = 55_000
+/** A status read during the poll is cheap; never let one eat the budget. */
+const POLL_READ_TIMEOUT_MS = 4_000
+
 /** Fire a session lifecycle call, logging rather than throwing on refusal. */
 async function sessionAction(action: 'stop' | 'logout' | 'start'): Promise<boolean> {
   // Tighter than the default: three of these run before a 50s poll, and the
@@ -171,18 +178,30 @@ async function sessionAction(action: 'stop' | 'logout' | 'start'): Promise<boole
 }
 
 /** Poll until the session reaches a terminal state we can act on. */
-async function pollForPairable(attempts: number): Promise<WahaSessionStatus | null> {
-  for (let i = 0; i < attempts; i++) {
+/**
+ * Poll until the session is pairable or the deadline passes.
+ *
+ * Bounded by wall clock, not by attempt count: an attempt count looks like a
+ * budget but is not one, because each status read can itself hang for its own
+ * timeout. Twenty-five attempts at 15s a read is seven minutes, and nothing
+ * caps it server-side — `maxDuration` is a Vercel setting and this app is
+ * self-hosted, so a runaway poll just keeps the browser spinning forever.
+ */
+async function pollForPairable(deadline: number): Promise<WahaSessionStatus | null> {
+  let last: WahaSessionStatus | null = null
+  while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 2000))
-    const status = await getSessionStatus()
+    const status = await getSessionStatus(POLL_READ_TIMEOUT_MS)
     if (!status) continue
+    last = status
     if (status.status === 'SCAN_QR_CODE' || status.status === 'WORKING') return status
   }
-  return getSessionStatus()
+  return last ?? getSessionStatus(POLL_READ_TIMEOUT_MS)
 }
 
 export async function restartSession(): Promise<WahaSessionStatus | null> {
-  const current = await getSessionStatus()
+  const deadline = Date.now() + RECONNECT_BUDGET_MS
+  const current = await getSessionStatus(POLL_READ_TIMEOUT_MS)
   // Already paired, or a pairing window is already open — leave it alone.
   if (current?.status === 'WORKING' || current?.status === 'SCAN_QR_CODE') return current
 
@@ -200,7 +219,7 @@ export async function restartSession(): Promise<WahaSessionStatus | null> {
     console.warn('[waha] start refused; polling for a QR regardless')
   }
 
-  return pollForPairable(25)
+  return pollForPairable(deadline)
 }
 
 /**

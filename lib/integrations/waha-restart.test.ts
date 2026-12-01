@@ -21,7 +21,7 @@ describe('restartSession', () => {
 
   beforeEach(() => {
     jest.resetModules()
-    jest.useFakeTimers()
+    jest.useFakeTimers({ doNotFake: ['performance'] })
     process.env.WAHA_URL = 'http://waha.test'
     process.env.WAHA_API_KEY = 'test-key'
     process.env.WAHA_SESSION = 'default'
@@ -35,13 +35,15 @@ describe('restartSession', () => {
   })
 
   /**
-   * Drive the 2s poll timers to completion. `advanceTimersByTimeAsync` is
-   * required rather than the sync variant: each poll iteration awaits a fetch,
-   * and the sync version does not drain those microtasks between ticks.
+   * Drive the poll to completion. `advanceTimersByTimeAsync` is required rather
+   * than the sync variant: each iteration awaits a fetch, and the sync version
+   * does not drain those microtasks between ticks. Fake timers also move
+   * `Date.now()`, which is what ends the wall-clock budget — so this advances
+   * past the 55s deadline.
    */
   async function run(restartSession: () => Promise<unknown>) {
     const promise = restartSession()
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 40; i++) {
       await jest.advanceTimersByTimeAsync(2000)
     }
     return promise
